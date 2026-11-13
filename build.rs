@@ -240,6 +240,12 @@ mod ffmpeg {
         builder.files(
             ["ffmpeg_ram_encode.cpp", "ffmpeg_ram_decode.cpp"].map(|f| ffmpeg_ram_dir.join(f)),
         );
+
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            let vt = manifest_dir.join("src").join("ffmpeg_ram");
+            builder.file(vt.join("vt_pixbuf_encode.mm"));
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
     }
 
     #[cfg(feature = "vram")]
