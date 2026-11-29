@@ -186,6 +186,13 @@ impl Encoder {
 
     pub fn set_bitrate(&mut self, kbs: i32) -> Result<(), ()> {
         let ret = unsafe { ffmpeg_ram_set_bitrate(self.codec, kbs) };
+        // The pixel-buffer session is a second, independent encoder; a bitrate change that only
+        // reaches the ffmpeg session leaves the packets on the wire at the old rate.
+        self.ctx.kbs = kbs;
+        #[cfg(target_os = "macos")]
+        if let Some(vt) = &self.vt {
+            vt.set_bitrate(kbs);
+        }
         if ret == 0 {
             Ok(())
         } else {

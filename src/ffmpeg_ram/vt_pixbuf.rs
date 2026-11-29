@@ -29,6 +29,7 @@ extern "C" {
         obj: *const c_void,
     ) -> *mut VTPixbufEncoder;
     fn vt_pixbuf_encode(enc: *mut VTPixbufEncoder, cvpixelbuffer: *mut c_void, pts: i64) -> c_int;
+    fn vt_pixbuf_set_bitrate(enc: *mut VTPixbufEncoder, kbps: c_int);
     fn vt_pixbuf_free(enc: *mut VTPixbufEncoder);
 }
 
@@ -115,6 +116,11 @@ impl VTEncoder {
             return Err(e.into());
         }
         self.drain()
+    }
+
+    /// Applies to the live session too, so a quality change does not need a new encoder.
+    pub fn set_bitrate(&self, kbps: i32) {
+        unsafe { vt_pixbuf_set_bitrate(self.enc, kbps) }
     }
 
     fn drain(&self) -> Result<Vec<Frame>, Box<dyn std::error::Error>> {

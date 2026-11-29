@@ -231,6 +231,16 @@ int vt_pixbuf_encode(VTPixbufEncoder* e, void* cvpixbuf, int64_t pts) {
   return (int)rc;
 }
 
+void vt_pixbuf_set_bitrate(VTPixbufEncoder* e, int kbps) {
+  if (!e || kbps <= 0) return;
+  // Stored as well as applied: a session opened later starts from the latest request.
+  e->kbps = kbps;
+  if (e->session) {
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_AverageBitRate,
+                         (__bridge CFTypeRef)@(kbps * 1000));
+  }
+}
+
 void vt_pixbuf_free(VTPixbufEncoder* e) {
   if (!e) return;
   if (e->session) {
