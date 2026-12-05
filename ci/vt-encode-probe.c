@@ -10,16 +10,29 @@
 // touches nothing in the crate, so a failure here is a fact about ffmpeg + the runner, not
 // about the change under review.
 //
+// The arms are chosen so each one answers a different question:
+//   1  h264 / NV12 surface / 720p / allow_sw=0            the shape under test
+//   2  h264 / BGRA surface / 720p / allow_sw=0            can the BGRA->NV12 conversion be
+//                                                         skipped, i.e. does VT eat a BGRA
+//                                                         surface straight from the capturer
+//   3  h264 / BGRA surface / 4096x2304 / allow_sw=0       the resolution regime the capture
+//                                                         side actually runs at
+//   4  h264 / NV12 surface / 720p / allow_sw=1            separates "this runner has no
+//                                                         hardware encoder" (3 above, 0
+//                                                         here) from "this build cannot open
+//                                                         it" (both fail)
+//   5  hevc / NV12 surface / 720p / allow_sw=0            control: the codec upstream leaves
+//                                                         enabled
+//
 // Build (the lane script does this):
 //   clang -O2 -o "$S/vt-encode-probe" ci/vt-encode-probe.c \
 //     -I"$PREFIX/include" "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a" \
 //     -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
 //     -framework CoreFoundation -framework Security -framework AudioToolbox \
-//     -lc++ -lm
+//     -lc++ -lz -lm
 //
-// Exit: 0 = found, opened and produced at least one packet from a CVPixelBuffer-backed frame.
-//       3 = found but would not open.  4 = opened but produced no packet.
-//       1 = the encoder is not in this ffmpeg at all (the configure flag did not take).
+// Exit: 0 = arm 1 found, opened and produced a packet. 3 = found but would not open.
+//       4 = opened but produced no packet. 1 = the encoder is not in this ffmpeg at all.
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
@@ -71,9 +84,10 @@ static CVPixelBufferRef make_surface(int w, int h, OSType pf, int seed) {
     return pb;
 }
 
-// One arm: open `name` at WxH on AV_PIX_FMT_VIDEOTOOLBOX and try to encode `frames` frames
-// whose data[3] carries a real CVPixelBuffer.
-static int arm(const char* name, enum AVPixelFormat sw_fmt, int allow_sw, int w, int h, int frames) {
+// One arm: open `name` at WxH on AV_PIX_FMT_VIDEOTOOLBOX and encode `frames` frames whose
+// data[3] carries a real, IOSurface-backed CVPixelBuffer of format `pb_fmt`.
+static int arm(const char* name, enum AVPixelFormat sw_fmt, OSType pb_fmt, int allow_sw,
+               int w, int h, int frames) {
     int rc;
     const AVCodec* codec = avcodec_find_encoder_by_name(name);
     printf("[probe] find %-18s -> %s\n", name, codec ? "OK" : "NULL");
@@ -94,8 +108,11 @@ static int arm(const char* name, enum AVPixelFormat sw_fmt, int allow_sw, int w,
     av_opt_set(ctx->priv_data, "allow_sw", allow_sw ? "1" : "0", 0);
 
     rc = avcodec_open2(ctx, codec, NULL);
-    printf("[probe] open %s sw_pix_fmt=%d allow_sw=%d %dx%d -> rc=%d\n",
-           name, (int)sw_fmt, allow_sw, w, h, rc);
+    printf("[probe] open %s sw_pix_fmt=%d pb_fmt=%c%c%c%c allow_sw=%d %dx%d -> rc=%d\n",
+           name, (int)sw_fmt,
+           (char)((pb_fmt >> 24) & 0xFF), (char)((pb_fmt >> 16) & 0xFF),
+           (char)((pb_fmt >> 8) & 0xFF), (char)(pb_fmt & 0xFF),
+           allow_sw, w, h, rc);
     if (rc < 0) {
         char err[256] = {0};
         av_strerror(rc, err, sizeof(err));
@@ -104,12 +121,10 @@ static int arm(const char* name, enum AVPixelFormat sw_fmt, int allow_sw, int w,
         return 3;
     }
 
-    OSType pf = (sw_fmt == AV_PIX_FMT_BGRA) ? kCVPixelFormatType_32BGRA
-                                            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     int packets = 0, bytes = 0, keys = 0, annexb_ok = 0, annexb_bad = 0, sent = 0;
     AVPacket* pkt = av_packet_alloc();
     for (int i = 0; i < frames; i++) {
-        CVPixelBufferRef pb = make_surface(w, h, pf, i);
+        CVPixelBufferRef pb = make_surface(w, h, pb_fmt, i);
         if (!pb) break;
 
         AVFrame* f = av_frame_alloc();
@@ -158,16 +173,15 @@ static int arm(const char* name, enum AVPixelFormat sw_fmt, int allow_sw, int w,
 int main(void) {
     printf("[probe] ffmpeg %s / libavcodec %u\n", av_version_info(), avcodec_version());
 
-    // Arm 1 is the shape under test: hardware-only VT, surface handed in through data[3].
-    int a = arm("h264_videotoolbox", AV_PIX_FMT_NV12, 0, 1280, 720, 10);
-    printf("[probe] RESULT h264_videotoolbox allow_sw=0 -> %d\n", a);
-    // Arm 2 separates "this runner has no hardware encoder" from "this build cannot open it":
-    // with allow_sw=1 ffmpeg falls back to the software VT encoder, which opens on any Mac,
-    // so 3 here with a 0 above means the runner lacks the hardware encoder.
-    int b = arm("h264_videotoolbox", AV_PIX_FMT_NV12, 1, 1280, 720, 10);
-    printf("[probe] RESULT h264_videotoolbox allow_sw=1 -> %d\n", b);
-    // Arm 3 is the codec upstream leaves enabled, as a control for the same contract.
-    int c = arm("hevc_videotoolbox", AV_PIX_FMT_NV12, 0, 1280, 720, 10);
-    printf("[probe] RESULT hevc_videotoolbox allow_sw=0 -> %d\n", c);
-    return a;
+    int a1 = arm("h264_videotoolbox", AV_PIX_FMT_NV12, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 0, 1280, 720, 10);
+    printf("[probe] RESULT 1 h264 NV12-surface 720p allow_sw=0 -> %d\n", a1);
+    int a2 = arm("h264_videotoolbox", AV_PIX_FMT_BGRA, kCVPixelFormatType_32BGRA, 0, 1280, 720, 10);
+    printf("[probe] RESULT 2 h264 BGRA-surface 720p allow_sw=0 -> %d\n", a2);
+    int a3 = arm("h264_videotoolbox", AV_PIX_FMT_BGRA, kCVPixelFormatType_32BGRA, 0, 4096, 2304, 10);
+    printf("[probe] RESULT 3 h264 BGRA-surface 4096x2304 allow_sw=0 -> %d\n", a3);
+    int a4 = arm("h264_videotoolbox", AV_PIX_FMT_NV12, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1, 1280, 720, 10);
+    printf("[probe] RESULT 4 h264 NV12-surface 720p allow_sw=1 -> %d\n", a4);
+    int a5 = arm("hevc_videotoolbox", AV_PIX_FMT_NV12, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 0, 1280, 720, 10);
+    printf("[probe] RESULT 5 hevc NV12-surface 720p allow_sw=0 (control) -> %d\n", a5);
+    return a1;
 }
