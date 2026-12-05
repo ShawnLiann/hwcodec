@@ -58,15 +58,16 @@ fi
 echo "# --- encoder symbol census (expect 1 definition per codec) ---"
 H264_ENC=$(nm -g "$PREFIX/lib/libavcodec.a" 2>/dev/null | grep -c ' S _ff_h264_videotoolbox_encoder')
 HEVC_ENC=$(nm -g "$PREFIX/lib/libavcodec.a" 2>/dev/null | grep -c ' S _ff_hevc_videotoolbox_encoder')
-H264_DEC=$(nm -g "$PREFIX/lib/libavcodec.a" 2>/dev/null | grep -c ' S _ff_h264_videotoolbox_decoder')
+H264_REG=$(nm -g "$PREFIX/lib/libavcodec.a" 2>/dev/null | grep -c ' U _ff_h264_videotoolbox_encoder')
+H264_HW=$(nm -g "$PREFIX/lib/libavcodec.a" 2>/dev/null | grep -c ' S _ff_h264_videotoolbox_hwaccel')
 echo "h264_videotoolbox encoder definitions: ${H264_ENC:-0}"
 echo "hevc_videotoolbox encoder definitions: ${HEVC_ENC:-0}"
-echo "h264_videotoolbox decoder definitions: ${H264_DEC:-0} (control: was already present)"
-if [ "${H264_ENC:-0}" -lt 1 ]; then
-  echo "FAIL: this ffmpeg has no h264_videotoolbox encoder -- the configure flag did not take, or the cached build predates it"
+echo "h264_videotoolbox encoder references (allcodecs.o registration): ${H264_REG:-0}"
+echo "h264_videotoolbox hwaccel definitions: ${H264_HW:-0} (control: the decode side was already enabled)"
+if [ "${H264_ENC:-0}" -lt 1 ] || [ "${H264_REG:-0}" -lt 1 ]; then
+  echo "FAIL: this ffmpeg cannot be asked for h264_videotoolbox by name -- the configure flag did not take, or the cached build predates it"
   exit 3
 fi
-grep -E '^#define CONFIG_(H264|HEVC)_VIDEOTOOLBOX_ENCODER' "$FF/config.h" 2>/dev/null
 
 # build.rs wants a vcpkg-shaped installed/<triplet>/{include,lib}
 ARCH=x64-osx; [ "$(uname -m)" = arm64 ] && ARCH=arm64-osx
