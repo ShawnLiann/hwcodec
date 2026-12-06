@@ -93,7 +93,7 @@ export LIBCLANG_PATH=${LIBCLANG_PATH:-$(xcode-select -p)/Toolchains/XcodeDefault
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$S/target-run}
 cd "$REPO" || exit 2
 echo "# ci run-check $(git rev-parse --short HEAD) on ffmpeg $FFVER ($ARCH) / $(uname -m) / $(sw_vers -productVersion)"
-cargo test --test macos_surface -- --nocapture --test-threads=1 2>&1 | grep -v "^ *ld: warning" | tail -40
+cargo test --test macos_encode_surface -- --nocapture --test-threads=1 2>&1 | grep -v "^ *ld: warning" | tail -40
 TEST_RC=${PIPESTATUS[0]}
 echo "# --- summary: h264 encoder symbols=${H264_ENC:-0} probe=$PROBE_RC cargo-test=$TEST_RC ---"
 exit "$TEST_RC"
