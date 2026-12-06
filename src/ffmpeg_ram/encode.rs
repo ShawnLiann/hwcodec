@@ -20,6 +20,8 @@ use std::{
 use super::Priority;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::common::Driver;
+#[cfg(target_os = "macos")]
+use crate::ffmpeg_ram::{ffmpeg_ram_encode_surface, ffmpeg_ram_new_encoder_surface};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodeContext {
@@ -416,6 +418,78 @@ impl Drop for Encoder {
             self.codec = std::ptr::null_mut();
             let _ = Box::from_raw(self.frames);
             trace!("Encoder dropped");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Encoder {
+    /// Creates an encoder that takes VideoToolbox pixel buffers instead of RAM
+    /// slices. `ctx.pixfmt` is the format inside those buffers (NV12 or BGRA);
+    /// the encoder's own pix_fmt is AV_PIX_FMT_VIDEOTOOLBOX, which is what
+    /// makes ffmpeg take the buffer instead of copying into one. There is no
+    /// software frame, so `ctx.align` and the line-size table do not apply.
+    pub fn new_surface(ctx: EncodeContext) -> Result<Self, ()> {
+        init_av_log();
+        if ctx.width % 2 == 1 || ctx.height % 2 == 1 {
+            return Err(());
+        }
+        unsafe {
+            let gpu = std::env::var("RUSTDESK_HWCODEC_NVENC_GPU")
+                .unwrap_or("-1".to_owned())
+                .parse()
+                .unwrap_or(-1);
+            let mc_name = ctx.mc_name.clone().unwrap_or_default();
+            let codec = ffmpeg_ram_new_encoder_surface(
+                CString::new(ctx.name.as_str()).map_err(|_| ())?.as_ptr(),
+                CString::new(mc_name.as_str()).map_err(|_| ())?.as_ptr(),
+                ctx.width,
+                ctx.height,
+                ctx.pixfmt as c_int,
+                ctx.fps,
+                ctx.gop,
+                ctx.rc as _,
+                ctx.quality as _,
+                ctx.kbs,
+                ctx.q,
+                ctx.thread_count,
+                gpu,
+                Some(Encoder::callback),
+            );
+            if codec.is_null() {
+                return Err(());
+            }
+            Ok(Encoder {
+                codec,
+                frames: Box::into_raw(Box::new(Vec::<EncodeFrame>::new())),
+                ctx,
+                linesize: Vec::new(),
+                offset: Vec::new(),
+                length: 0,
+            })
+        }
+    }
+
+    /// One call, one frame: `surface` is a CVPixelBufferRef borrowed for the
+    /// duration of the call; the encoder takes its own reference and releases
+    /// it before returning. Same contract as ffmpeg_ram_encode_surface().
+    pub fn encode_surface(
+        &mut self,
+        surface: *mut c_void,
+        ms: i64,
+    ) -> Result<&mut Vec<EncodeFrame>, i32> {
+        unsafe {
+            (&mut *self.frames).clear();
+            let result = ffmpeg_ram_encode_surface(
+                self.codec,
+                surface as *const c_void,
+                self.frames as *const _ as *const c_void,
+                ms,
+            );
+            if result < 0 {
+                return Err(result);
+            }
+            Ok(&mut *self.frames)
         }
     }
 }

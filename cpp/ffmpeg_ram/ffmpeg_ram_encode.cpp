@@ -21,6 +21,14 @@ extern "C" {
 #include "win.h"
 #endif
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <CoreVideo/CoreVideo.h>
+#define RAM_ENC_SURFACE 1
+#endif
+
 static int calculate_offset_length(int pix_fmt, int height, const int *linesize,
                                    int *offset, int *length) {
   switch (pix_fmt) {
@@ -94,6 +102,14 @@ namespace {
 typedef void (*RamEncodeCallback)(const uint8_t *data, int len, int64_t pts,
                                   int key, const void *obj);
 
+#ifdef RAM_ENC_SURFACE
+static void release_pixel_buffer(void *opaque, uint8_t *data) {
+  (void)data;
+  if (opaque)
+    CFRelease((CVPixelBufferRef)opaque);
+}
+#endif
+
 class FFmpegRamEncoder {
 public:
   AVCodecContext *c_ = NULL;
@@ -116,6 +132,7 @@ public:
   int gpu_ = 0;
   RamEncodeCallback callback_ = NULL;
   int offset_[AV_NUM_DATA_POINTERS] = {0};
+  bool surface_ = false;
 
   AVHWDeviceType hw_device_type_ = AV_HWDEVICE_TYPE_NONE;
   AVPixelFormat hw_pixfmt_ = AV_PIX_FMT_NONE;
@@ -125,7 +142,7 @@ public:
   FFmpegRamEncoder(const char *name, const char *mc_name, int width, int height,
                    int pixfmt, int align, int fps, int gop, int rc, int quality,
                    int kbs, int q, int thread_count, int gpu,
-                   RamEncodeCallback callback) {
+                   RamEncodeCallback callback, bool surface = false) {
     name_ = name;
     mc_name_ = mc_name ? mc_name : "";
     width_ = width;
@@ -141,6 +158,10 @@ public:
     thread_count_ = thread_count;
     gpu_ = gpu;
     callback_ = callback;
+    surface_ = surface;
+    if (surface_) {
+      hw_pixfmt_ = AV_PIX_FMT_VIDEOTOOLBOX;
+    }
     if (name_.find("vaapi") != std::string::npos) {
       hw_device_type_ = AV_HWDEVICE_TYPE_VAAPI;
       hw_pixfmt_ = AV_PIX_FMT_VAAPI;
@@ -206,17 +227,19 @@ public:
       }
     }
 
-    if (!(frame_ = av_frame_alloc())) {
-      LOG_ERROR(std::string("Could not allocate video frame"));
-      return false;
-    }
-    frame_->format = pixfmt_;
-    frame_->width = width_;
-    frame_->height = height_;
+    if (!surface_) {
+      if (!(frame_ = av_frame_alloc())) {
+        LOG_ERROR(std::string("Could not allocate video frame"));
+        return false;
+      }
+      frame_->format = pixfmt_;
+      frame_->width = width_;
+      frame_->height = height_;
 
-    if ((ret = av_frame_get_buffer(frame_, align_)) < 0) {
-      LOG_ERROR(std::string("av_frame_get_buffer failed, ret = ") + av_err2str(ret));
-      return false;
+      if ((ret = av_frame_get_buffer(frame_, align_)) < 0) {
+        LOG_ERROR(std::string("av_frame_get_buffer failed, ret = ") + av_err2str(ret));
+        return false;
+      }
     }
 
     if (!(pkt_ = av_packet_alloc())) {
@@ -256,13 +279,15 @@ public:
       return false;
     }
 
-    if (ffmpeg_ram_get_linesize_offset_length(pixfmt_, width_, height_, align_,
-                                              NULL, offset_, length) != 0)
-      return false;
+    if (!surface_) {
+      if (ffmpeg_ram_get_linesize_offset_length(pixfmt_, width_, height_, align_,
+                                                NULL, offset_, length) != 0)
+        return false;
 
-    for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
-      linesize[i] = frame_->linesize[i];
-      offset[i] = offset_[i];
+      for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
+        linesize[i] = frame_->linesize[i];
+        offset[i] = offset_[i];
+      }
     }
     return true;
   }
@@ -270,6 +295,8 @@ public:
   int encode(const uint8_t *data, int length, const void *obj, uint64_t ms) {
     int ret;
 
+    if (surface_)
+      return -1;
     if ((ret = av_frame_make_writable(frame_)) != 0) {
       LOG_ERROR(std::string("av_frame_make_writable failed, ret = ") + av_err2str(ret));
       return ret;
@@ -289,6 +316,50 @@ public:
 
     return do_encode(tmp_frame, obj, ms);
   }
+
+#ifdef RAM_ENC_SURFACE
+  int encode_surface(const void *pixel_buffer, const void *obj, int64_t ms) {
+    if (!surface_ || !pixel_buffer)
+      return -1;
+    CVPixelBufferRef pb = (CVPixelBufferRef)pixel_buffer;
+    if (!CVPixelBufferGetIOSurface(pb))
+      return -1;
+    if ((int)CVPixelBufferGetWidth(pb) != width_ ||
+        (int)CVPixelBufferGetHeight(pb) != height_)
+      return -1;
+    OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+    bool format_ok = false;
+    if (pixfmt_ == AV_PIX_FMT_NV12) {
+      format_ok = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                  fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    } else if (pixfmt_ == AV_PIX_FMT_BGRA) {
+      format_ok = fmt == kCVPixelFormatType_32BGRA;
+    }
+    if (!format_ok)
+      return -1;
+
+    CFRetain(pb);
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) {
+      CFRelease(pb);
+      return -1;
+    }
+    frame->format = AV_PIX_FMT_VIDEOTOOLBOX;
+    frame->width = width_;
+    frame->height = height_;
+    frame->data[3] = (uint8_t *)pb;
+    frame->buf[0] =
+        av_buffer_create((uint8_t *)pb, 0, release_pixel_buffer, (void *)pb, 0);
+    if (!frame->buf[0]) {
+      av_frame_free(&frame);
+      CFRelease(pb);
+      return -1;
+    }
+    int ret = do_encode(frame, obj, ms);
+    av_frame_free(&frame);
+    return ret;
+  }
+#endif
 
   void free_encoder() {
     if (pkt_)
@@ -435,6 +506,50 @@ ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
   }
   return NULL;
 }
+
+#ifdef RAM_ENC_SURFACE
+extern "C" FFmpegRamEncoder *ffmpeg_ram_new_encoder_surface(
+    const char *name, const char *mc_name, int width, int height, int sw_pixfmt,
+    int fps, int gop, int rc, int quality, int kbs, int q, int thread_count,
+    int gpu, RamEncodeCallback callback) {
+  FFmpegRamEncoder *encoder = NULL;
+  try {
+    if (sw_pixfmt != AV_PIX_FMT_NV12 && sw_pixfmt != AV_PIX_FMT_BGRA)
+      return NULL;
+    encoder = new FFmpegRamEncoder(name, mc_name, width, height, sw_pixfmt, 1,
+                                   fps, gop, rc, quality, kbs, q, thread_count,
+                                   gpu, callback, true);
+    if (encoder) {
+      if (encoder->init(NULL, NULL, NULL)) {
+        return encoder;
+      }
+    }
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("new FFmpegRamEncoder failed, ") + std::string(e.what()));
+  } catch (...) {
+    LOG_ERROR("ffmpeg_ram_new_encoder_surface: unknown exception");
+  }
+  if (encoder) {
+    encoder->free_encoder();
+    delete encoder;
+    encoder = NULL;
+  }
+  return NULL;
+}
+
+extern "C" int ffmpeg_ram_encode_surface(FFmpegRamEncoder *encoder,
+                                          const void *pixel_buffer,
+                                          const void *obj, int64_t ms) {
+  try {
+    return encoder->encode_surface(pixel_buffer, obj, ms);
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("ffmpeg_ram_encode_surface failed, ") + std::string(e.what()));
+  } catch (...) {
+    LOG_ERROR("ffmpeg_ram_encode_surface: unknown exception");
+  }
+  return -1;
+}
+#endif
 
 extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
                                  int length, const void *obj, uint64_t ms) {
